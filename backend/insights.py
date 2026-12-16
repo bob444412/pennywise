@@ -1,3 +1,4 @@
+
 """LLM spending insight with a deterministic rule-based fallback.
 
 Privacy contract: this module only ever receives aggregated totals
@@ -5,6 +6,7 @@ Privacy contract: this module only ever receives aggregated totals
 merchant names, and dates are rejected by the request model before any
 of this code runs, and only the aggregates are sent to Anthropic.
 """
+
 import logging
 import hashlib
 import json
@@ -17,21 +19,24 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+
 ALLOWED_CATEGORIES = {
     "Groceries", "Restaurants", "Subscriptions", "Transport",
     "Shopping", "Utilities", "Health", "Other",
 }
+
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-DEFAULT_MODEL = "claude-haiku-5-5"  # cheapest current Haiku; override via ANTHROPIC_MODEL
+DEFAULT_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 1024
 TIMEOUT_SECONDS = 15.0
-RATE_LIMIT = 10            # LLM calls per IP ...
-RATE_WINDOW_SECONDS = 3600  # ... per hour (cache hits don't count)
+RATE_LIMIT = 10
+RATE_WINDOW_SECONDS = 3600
 CACHE_TTL_SECONDS = 600
 
 
 class AggregateSummary(BaseModel):
     """Aggregated spending only. extra='forbid' rejects raw transaction fields."""
+
     model_config = ConfigDict(extra="forbid")
 
     month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -46,27 +51,43 @@ class AggregateSummary(BaseModel):
     def _check_categories(cls, value: dict[str, float]) -> dict[str, float]:
         if len(value) > len(ALLOWED_CATEGORIES):
             raise ValueError("too many categories")
+
         for name, amount in value.items():
             if name not in ALLOWED_CATEGORIES:
                 raise ValueError(f"unknown category: {name}")
+
             if not (0 <= amount <= 1_000_000):
                 raise ValueError("category total out of range")
-        return {k: round(float(v), 2) for k, v in value.items() if v > 0}
+
+        return {
+            k: round(float(v), 2)
+            for k, v in value.items()
+            if v > 0
+        }
 
     @model_validator(mode="after")
     def _check_consistency(self):
         self.total_spending = round(self.total_spending, 2)
-        self.subscription_monthly_total = round(self.subscription_monthly_total, 2)
+        self.subscription_monthly_total = round(
+            self.subscription_monthly_total, 2
+        )
+
         category_sum = sum(self.category_totals.values())
-        if self.category_totals and abs(category_sum - self.total_spending) > max(1.0, 0.02 * self.total_spending):
-            raise ValueError("category totals do not add up to total_spending")
+
+        if self.category_totals and abs(
+            category_sum - self.total_spending
+        ) > max(1.0, 0.02 * self.total_spending):
+            raise ValueError(
+                "category totals do not add up to total_spending"
+            )
+
         return self
 
 
 class InsightResponse(BaseModel):
     insight: str
     action: str | None = None
-    source: str  # "llm" or "rules"
+    source: str
     model: str | None = None
     cached: bool = False
 
@@ -76,66 +97,118 @@ def _money(value: float) -> str:
 
 
 def rule_based_insight(summary: AggregateSummary) -> InsightResponse:
-    """Deterministic local fallback — always available, no API key needed."""
+    """Deterministic local fallback."""
+
     if not summary.category_totals or summary.total_spending <= 0:
         return InsightResponse(
-            insight=f"No spending was recorded for {summary.month} yet. Upload a recent statement to see a monthly summary.",
+            insight=(
+                f"No spending was recorded for {summary.month} yet. "
+                "Upload a recent statement to see a monthly summary."
+            ),
             source="rules",
         )
-    top_category, top_amount = max(summary.category_totals.items(), key=lambda kv: kv[1])
+
+    top_category, top_amount = max(
+        summary.category_totals.items(),
+        key=lambda kv: kv[1]
+    )
+
     share = top_amount / summary.total_spending * 100
-    text = (f"Your largest spending category in {summary.month} is {top_category} "
-            f"at {_money(top_amount)} ({share:.0f}% of {_money(summary.total_spending)}).")
+
+    text = (
+        f"Your largest spending category in {summary.month} "
+        f"is {top_category} at {_money(top_amount)} "
+        f"({share:.0f}% of {_money(summary.total_spending)})."
+    )
+
     if summary.subscription_count:
-        text += (f" There are {summary.subscription_count} likely monthly subscriptions, "
-                 f"estimated at {_money(summary.subscription_monthly_total)} per month; "
-                 "review them to see whether they're all still useful.")
+        text += (
+            f" There are {summary.subscription_count} likely "
+            "monthly subscriptions, estimated at "
+            f"{_money(summary.subscription_monthly_total)} per month; "
+            "review them to see whether they're all still useful."
+        )
     else:
         text += " No monthly recurring charges were detected."
-    return InsightResponse(insight=text, source="rules")
+
+    return InsightResponse(
+        insight=text,
+        source="rules"
+    )
 
 
 def _allowed_numbers(summary: AggregateSummary) -> set[float]:
-    allowed = {summary.total_spending, float(summary.transaction_count),
-               float(summary.subscription_count), summary.subscription_monthly_total,
-               float(summary.month[:4]), float(summary.month[5:7])}
+    allowed = {
+        summary.total_spending,
+        float(summary.transaction_count),
+        float(summary.subscription_count),
+        summary.subscription_monthly_total,
+        float(summary.month[:4]),
+        float(summary.month[5:7]),
+    }
+
     for amount in summary.category_totals.values():
         allowed.add(amount)
+
         if summary.total_spending > 0:
             share = amount / summary.total_spending * 100
-            allowed.update({round(share), round(share, 1)})
+            allowed.update({
+                round(share),
+                round(share, 1)
+            })
+
     return allowed
 
 
-def _numbers_grounded(text: str, summary: AggregateSummary) -> bool:
-    """Reject output mentioning numbers that don't come from the aggregates."""
+def _numbers_grounded(
+    text: str,
+    summary: AggregateSummary
+) -> bool:
+    """Reject numbers that do not come from the aggregates."""
+
     allowed = _allowed_numbers(summary)
+
     for token in re.findall(r"\d[\d,]*\.?\d*", text):
         value = float(token.replace(",", ""))
+
         if not any(abs(value - a) <= 0.51 for a in allowed):
             return False
+
     return True
 
 
-def _call_anthropic(summary: AggregateSummary, api_key: str, model: str) -> dict[str, Any]:
-    """Single Messages API call. Isolated so tests can mock it."""
+def _call_anthropic(
+    summary: AggregateSummary,
+    api_key: str,
+    model: str
+) -> dict[str, Any]:
+    """Send a Messages API request to Anthropic."""
+
     payload = {
         "month": summary.month,
         "total_spending_usd": summary.total_spending,
         "transaction_count": summary.transaction_count,
         "category_totals_usd": summary.category_totals,
         "subscription_count": summary.subscription_count,
-        "subscription_monthly_total_usd": summary.subscription_monthly_total,
+        "subscription_monthly_total_usd":
+            summary.subscription_monthly_total,
     }
+
     prompt = (
-        "You are a careful personal-finance assistant. Using ONLY the aggregated "
-        "spending summary below, write one short insight (max 2 sentences) and one "
-        "small actionable suggestion (max 1 sentence). Use only numbers that appear "
-        "in the summary or are simple percentages of the total; never invent amounts, "
-        "merchants, dates, or trends. Do not give investment, tax, or medical advice. "
-        'Reply with JSON only: {"insight": "...", "action": "..."}\n\n'
+        "You are a careful personal-finance assistant. "
+        "Using ONLY the aggregated spending summary below, "
+        "write one short insight (max 2 sentences) and one "
+        "small actionable suggestion (max 1 sentence). "
+        "Use only numbers that appear in the summary or are "
+        "simple percentages of the total; never invent amounts, "
+        "merchants, dates, or trends. "
+        "Do not give investment, tax, or medical advice. "
+        "Do not include markdown formatting or code fences. "
+        'Reply with JSON only: {"insight": "...", "action": "..."}'
+        "\n\n"
         f"Summary: {json.dumps(payload)}"
     )
+
     response = httpx.post(
         ANTHROPIC_URL,
         headers={
@@ -146,86 +219,175 @@ def _call_anthropic(summary: AggregateSummary, api_key: str, model: str) -> dict
         json={
             "model": model,
             "max_tokens": MAX_TOKENS,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
         },
         timeout=TIMEOUT_SECONDS,
     )
+
     response.raise_for_status()
+
     data = response.json()
-    text = "".join(block.get("text", "") for block in data.get("content", [])
-                   if block.get("type") == "text").strip()
-    # Tolerate code fences around the JSON.
+
+    text = "".join(
+        block.get("text", "")
+        for block in data.get("content", [])
+        if block.get("type") == "text"
+    ).strip()
+
     logging.info(
-    "Claude response: stop_reason=%s, text_length=%s",
-    data.get("stop_reason"),
-    len(text)
-)
+        "Claude response: stop_reason=%s, text_length=%s",
+        data.get("stop_reason"),
+        len(text)
+    )
 
-text = re.sub(
-    r"^```(?:json)?\s*|\s*```$",
-    "",
-    text.strip()
-)
+    # Remove optional markdown code fences.
+    text = re.sub(
+        r"^```(?:json)?\s*|\s*```$",
+        "",
+        text.strip()
+    )
 
-start = text.find("{")
-end = text.rfind("}")
+    # Extract the JSON object from the response.
+    start = text.find("{")
+    end = text.rfind("}")
 
-if start == -1 or end <= start:
-    raise ValueError("Claude did not return a complete JSON object")
+    if start == -1 or end <= start:
+        raise ValueError(
+            "Claude did not return a complete JSON object"
+        )
 
-parsed = json.loads(text[start:end + 1])
+    parsed = json.loads(text[start:end + 1])
+
     if not isinstance(parsed, dict):
-        raise ValueError("LLM output was not a JSON object")
+        raise ValueError(
+            "LLM output was not a JSON object"
+        )
+
     return parsed
 
 
 _cache: dict[str, tuple[float, InsightResponse]] = {}
+
 _rate_buckets: dict[str, deque] = defaultdict(deque)
 
 
 def _rate_limited(client_ip: str) -> bool:
     now = time.monotonic()
+
     bucket = _rate_buckets[client_ip]
+
     while bucket and now - bucket[0] > RATE_WINDOW_SECONDS:
         bucket.popleft()
+
     if len(bucket) >= RATE_LIMIT:
         return True
+
     bucket.append(now)
+
     return False
 
 
-def generate_insight(summary: AggregateSummary, client_ip: str = "unknown") -> InsightResponse:
-    """LLM insight when configured and valid; rule-based fallback otherwise."""
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+def generate_insight(
+    summary: AggregateSummary,
+    client_ip: str = "unknown"
+) -> InsightResponse:
+    """Generate an AI insight or return a rule-based fallback."""
+
+    api_key = os.getenv(
+        "ANTHROPIC_API_KEY", ""
+    ).strip()
+
     if not api_key:
-        logging.warning("ANTHROPIC_API_KEY is missing or empty")
+        logging.warning(
+            "ANTHROPIC_API_KEY is missing or empty"
+        )
         return rule_based_insight(summary)
-    model = os.getenv("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+
+    model = os.getenv(
+        "ANTHROPIC_MODEL",
+        DEFAULT_MODEL
+    ).strip() or DEFAULT_MODEL
 
     cache_key = hashlib.sha256(
-        json.dumps({"m": model, "s": summary.model_dump()}, sort_keys=True).encode()
+        json.dumps(
+            {
+                "m": model,
+                "s": summary.model_dump()
+            },
+            sort_keys=True
+        ).encode()
     ).hexdigest()
+
     hit = _cache.get(cache_key)
+
     if hit and time.monotonic() - hit[0] < CACHE_TTL_SECONDS:
-        return hit[1].model_copy(update={"cached": True})
+        return hit[1].model_copy(
+            update={"cached": True}
+        )
 
     if _rate_limited(client_ip):
+        logging.warning("AI insight rate limit reached")
         return rule_based_insight(summary)
 
     try:
-        parsed = _call_anthropic(summary, api_key, model)
-        insight = str(parsed.get("insight", "")).strip()
-        action = str(parsed.get("action", "")).strip() or None
-        if not insight or len(insight) > 600 or (action and len(action) > 300):
-            raise ValueError("LLM output failed length checks")
-        if not _numbers_grounded(insight + " " + (action or ""), summary):
-            raise ValueError("LLM output contained ungrounded numbers")
+        parsed = _call_anthropic(
+            summary,
+            api_key,
+            model
+        )
+
+        insight = str(
+            parsed.get("insight", "")
+        ).strip()
+
+        action = str(
+            parsed.get("action", "")
+        ).strip() or None
+
+        if (
+            not insight
+            or len(insight) > 600
+            or (action and len(action) > 300)
+        ):
+            raise ValueError(
+                "LLM output failed length checks"
+            )
+
+        if not _numbers_grounded(
+            insight + " " + (action or ""),
+            summary
+        ):
+            raise ValueError(
+                "LLM output contained ungrounded numbers"
+            )
 
     except httpx.HTTPStatusError as e:
         logging.error(
             "Anthropic API HTTP error: %s",
             e.response.status_code
         )
+
+        return rule_based_insight(summary)
+
+    except json.JSONDecodeError as e:
+        logging.error(
+            "Claude JSON parsing failed at position %s",
+            e.pos
+        )
+
+        return rule_based_insight(summary)
+
+    except ValueError as e:
+        logging.error(
+            "AI insight validation failed: %s",
+            str(e)
+        )
+
         return rule_based_insight(summary)
 
     except Exception as e:
@@ -233,9 +395,24 @@ def generate_insight(summary: AggregateSummary, client_ip: str = "unknown") -> I
             "AI insight failed: %s",
             type(e).__name__
         )
-        # No key errors, timeouts, bad JSON, hallucinated numbers: fall back quietly.
+
         return rule_based_insight(summary)
 
-    result = InsightResponse(insight=insight, action=action, source="llm", model=model)
-    _cache[cache_key] = (time.monotonic(), result)
+    result = InsightResponse(
+        insight=insight,
+        action=action,
+        source="llm",
+        model=model
+    )
+
+    _cache[cache_key] = (
+        time.monotonic(),
+        result
+    )
+
+    logging.info(
+        "AI insight successfully generated using %s",
+        model
+    )
+
     return result
