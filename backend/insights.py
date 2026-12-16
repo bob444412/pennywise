@@ -5,6 +5,7 @@ Privacy contract: this module only ever receives aggregated totals
 merchant names, and dates are rejected by the request model before any
 of this code runs, and only the aggregates are sent to Anthropic.
 """
+import logging
 import hashlib
 import json
 import os
@@ -180,6 +181,7 @@ def generate_insight(summary: AggregateSummary, client_ip: str = "unknown") -> I
     """LLM insight when configured and valid; rule-based fallback otherwise."""
     api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
     if not api_key:
+        logging.warning("ANTHROPIC_API_KEY is missing or empty")
         return rule_based_insight(summary)
     model = os.getenv("ANTHROPIC_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 
@@ -201,7 +203,19 @@ def generate_insight(summary: AggregateSummary, client_ip: str = "unknown") -> I
             raise ValueError("LLM output failed length checks")
         if not _numbers_grounded(insight + " " + (action or ""), summary):
             raise ValueError("LLM output contained ungrounded numbers")
-    except Exception:
+
+    except httpx.HTTPStatusError as e:
+        logging.error(
+            "Anthropic API HTTP error: %s",
+            e.response.status_code
+        )
+        return rule_based_insight(summary)
+
+    except Exception as e:
+        logging.error(
+            "AI insight failed: %s",
+            type(e).__name__
+        )
         # No key errors, timeouts, bad JSON, hallucinated numbers: fall back quietly.
         return rule_based_insight(summary)
 
