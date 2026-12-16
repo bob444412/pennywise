@@ -6,8 +6,10 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+
+from backend.insights import AggregateSummary, InsightResponse, generate_insight
 
 app = FastAPI(title="Pennywise API", version="0.1.0")
 _cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
@@ -157,5 +159,16 @@ async def analyze(file: UploadFile = File(...)):
         with engine.begin() as connection:
             connection.execute(insert(transactions_table), [{**row, "date": date.fromisoformat(row["date"]), "source_file": file.filename[:255]} for row in rows])
     return {"transactions": rows, "count": len(rows), "database_saved": engine is not None}
+
+
+@app.post("/api/insights/llm", response_model=InsightResponse)
+def llm_insight(summary: AggregateSummary, request: Request):
+    """AI insight from aggregated totals only; rule-based fallback without a key.
+
+    The request model forbids raw transaction fields, so merchants/dates can
+    never reach the LLM provider through this endpoint.
+    """
+    client_ip = request.client.host if request.client else "unknown"
+    return generate_insight(summary, client_ip=client_ip)
 
 

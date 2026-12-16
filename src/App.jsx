@@ -43,6 +43,9 @@ function App() {
   const [active, setActive] = useState('Overview');
   const [notice, setNotice] = useState('');
   const [insightNote, setInsightNote] = useState('');
+  const [insightSource, setInsightSource] = useState('local');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState('');
   const [busy, setBusy] = useState(false);
   const [period, setPeriod] = useState('This month');
   const inputRef = useRef(null);
@@ -98,7 +101,7 @@ function App() {
 
   async function uploadFile(file) {
     if (!file) return;
-    setBusy(true); setNotice(''); setInsightNote('');
+    setBusy(true); setNotice(''); setInsightNote(''); setInsightSource('local'); setAiError('');
     try {
       const form = new FormData(); form.append('file', file);
       const response = await fetch(`${API_BASE}/api/analyze`, { method: 'POST', body: form });
@@ -129,10 +132,41 @@ function App() {
     const subscriptionNote = subscriptions.length
       ? ` The file also has ${subscriptions.length} likely monthly subscriptions, estimated at ${money(monthlySubscriptions)} per month; review them to see whether they’re all still useful.`
       : ' No monthly recurring charges were detected in this file.';
-    setInsightNote(`Your largest spending category in ${currentMonthLabel} is ${topCategory} at ${money(topAmount)}.${subscriptionNote}`);
+    setInsightSource('local'); setAiError(''); setInsightNote(`Your largest spending category in ${currentMonthLabel} is ${topCategory} at ${money(topAmount)}.${subscriptionNote}`);
   }
 
-  function resetDemo() { setTransactions(initial); setNotice('Demo transactions restored.'); setInsightNote(''); setActive('Overview'); }
+
+  async function getAiInsight() {
+    // Privacy: only aggregated totals leave the browser — never merchants/dates.
+    const thisMonth = transactions.filter(tx => tx.date?.startsWith(currentMonth));
+    const categoryTotals = {};
+    thisMonth.forEach(tx => { const c = tx.category || 'Other'; categoryTotals[c] = Math.round(((categoryTotals[c] || 0) + Number(tx.amount)) * 100) / 100; });
+    const payload = {
+      month: currentMonth,
+      total_spending: Math.round(thisMonth.reduce((sum, tx) => sum + Number(tx.amount), 0) * 100) / 100,
+      transaction_count: thisMonth.length,
+      category_totals: categoryTotals,
+      subscription_count: subscriptions.length,
+      subscription_monthly_total: Math.round(subscriptionTotal * 100) / 100,
+    };
+    setAiBusy(true); setAiError('');
+    try {
+      const response = await fetch(`${API_BASE}/api/insights/llm`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      if (!response.ok) throw new Error(`AI insight failed (${response.status}).`);
+      const data = await response.json();
+      setInsightNote(data.action ? `${data.insight} ${data.action}` : data.insight);
+      setInsightSource(data.source === 'llm' ? 'ai' : 'local');
+      if (data.source !== 'llm') setAiError('AI is not configured on the server, so this is the local rule-based note.');
+    } catch (err) {
+      setAiError(/failed to fetch|networkerror|load failed/i.test(err.message)
+        ? 'Could not reach the Pennywise API for an AI insight. The local note still works.'
+        : err.message);
+    } finally { setAiBusy(false); }
+  }
+
+  function resetDemo() { setTransactions(initial); setNotice('Demo transactions restored.'); setInsightNote(''); setInsightSource('local'); setAiError(''); setActive('Overview'); }
   const shownTransactions = [...transactions].sort((a, b) => b.date.localeCompare(a.date));
   const shownSubscriptions = subscriptions;
 
@@ -144,7 +178,7 @@ function App() {
         {['Overview', 'Subscriptions', 'Transactions', 'Insights'].map(item => <button key={item} className={`nav-item ${active === item ? 'active' : ''}`} onClick={() => setActive(item)}><span className="nav-icon">{icons[item]}</span>{item}{item === 'Subscriptions' && <span className="nav-count">{subscriptions.length}</span>}</button>)}
       </nav>
       <div className="sidebar-spacer" />
-      <div className="privacy-card"><span className="privacy-icon">⌑</span><div><strong>You control your data</strong><p>CSV uploads stay in this app. Insights are calculated locally — no AI service receives your data.</p></div></div>
+      <div className="privacy-card"><span className="privacy-icon">⌑</span><div><strong>You control your data</strong><p>CSV uploads stay in this app. Local insights never leave your browser; the optional AI insight sends only category totals — never merchants or dates.</p></div></div>
       <button className="profile-button"><span className="avatar">V</span><span className="profile-copy"><strong>Veeksha</strong><small>Personal account</small></span><span className="dots">···</span></button>
     </aside>
 
@@ -167,14 +201,14 @@ function App() {
           </section>
           <section className="lower-grid">
             <div className="panel subscriptions-panel"><div className="panel-header"><div><h2>Subscriptions</h2><p>Recurring charges we spotted</p></div><button className="text-link" onClick={() => setActive('Subscriptions')}>View all <Icon name="chevron" size={14} /></button></div><div className="subscription-list">{subscriptions.slice(0, 4).map((sub, i) => <SubscriptionRow key={sub.merchant} sub={sub} i={i} />)}{!subscriptions.length && <EmptyState text="Upload transactions to find recurring charges." />}</div></div>
-            <div className="panel insight-card"><div className="insight-top"><span className="sparkle-box"><Icon name="spark" size={18} /></span><span className="ai-label">SMART MONEY NOTE</span><span className="beta">LOCAL</span></div><h2>A little more clarity, every month.</h2><p>{insightNote || 'Get a quick summary of your biggest spending category and likely monthly subscriptions. This runs locally from your uploaded transactions.'}</p><button className="button button-insight" onClick={getInsight} disabled={busy}><Icon name="spark" size={15} />{busy ? 'Working…' : 'Generate my insight'}<Icon name="chevron" size={15} /></button><span className="insight-footnote">Calculated locally · No AI API call</span></div>
+            <div className="panel insight-card"><div className="insight-top"><span className="sparkle-box"><Icon name="spark" size={18} /></span><span className="ai-label">SMART MONEY NOTE</span><span className="beta">{insightSource === 'ai' ? 'AI' : 'LOCAL'}</span></div><h2>A little more clarity, every month.</h2><p>{insightNote || 'Get a quick summary of your biggest spending category and likely monthly subscriptions. This runs locally from your uploaded transactions.'}</p><button className="button button-insight" onClick={getInsight} disabled={busy}><Icon name="spark" size={15} />{busy ? 'Working…' : 'Generate my insight'}<Icon name="chevron" size={15} /></button><button className="button button-light" onClick={getAiInsight} disabled={aiBusy}><Icon name="spark" size={15} />{aiBusy ? 'Asking AI…' : 'Generate AI insight'}</button>{aiError && <span className="insight-footnote" role="alert">{aiError}</span>}<span className="insight-footnote">{insightSource === 'ai' ? 'AI-generated from category totals only · Review before acting' : 'Calculated locally · AI button sends category totals only'}</span></div>
           </section>
           <section className="panel transactions-panel"><div className="panel-header"><div><h2>Recent transactions</h2><p>Your latest activity</p></div><button className="text-link" onClick={() => setActive('Transactions')}>View all <Icon name="chevron" size={14} /></button></div><TransactionTable transactions={shownTransactions.slice(0, 5)} /></section>
         </>}
 
         {active === 'Subscriptions' && <section className="panel full-panel"><div className="panel-header"><div><h2>Recurring charges</h2><p>Potential subscriptions identified from repeated merchant charges</p></div><div className="total-pill">{money(subscriptionTotal)} / month</div></div><div className="subscription-list large-list">{shownSubscriptions.map((sub, i) => <SubscriptionRow key={sub.merchant} sub={sub} i={i} />)}{!shownSubscriptions.length && <EmptyState text="No recurring charges detected yet. Upload a CSV with multiple months of transactions." />}</div><div className="fine-print">Subscription detection is an estimate based on repeated merchant names. Check each charge before making changes.</div></section>}
         {active === 'Transactions' && <section className="panel full-panel"><div className="panel-header"><div><h2>All transactions</h2><p>{transactions.length} transactions in this workspace</p></div><button className="button button-light" onClick={() => inputRef.current?.click()}><Icon name="upload" size={15} /> Upload CSV</button></div><TransactionTable transactions={shownTransactions} /></section>}
-        {active === 'Insights' && <section className="insight-page"><div className="panel insight-wide"><div className="insight-top"><span className="sparkle-box"><Icon name="spark" size={18} /></span><span className="ai-label">YOUR PERSONAL MONEY NOTE</span><span className="beta">LOCAL</span></div><h2>Make sense of your spending.</h2><p>{insightNote || 'Get a short summary of your largest spending category and recurring charges. This calculation runs locally in your app.'}</p><button className="button button-primary" onClick={getInsight} disabled={busy}><Icon name="spark" size={15} />{busy ? 'Working…' : 'Analyze my transactions'}</button><p className="privacy-note">The app calculates this summary from your transaction dates, merchants, amounts, and categories. It does not send them to an AI service.</p></div><div className="panel tips-panel"><h2>How insights work</h2><p>Spending totals and recurring charge checks are calculated by the app. The summary combines those calculations into a short note. Review subscription suggestions before acting.</p></div></section>}
+        {active === 'Insights' && <section className="insight-page"><div className="panel insight-wide"><div className="insight-top"><span className="sparkle-box"><Icon name="spark" size={18} /></span><span className="ai-label">YOUR PERSONAL MONEY NOTE</span><span className="beta">{insightSource === 'ai' ? 'AI' : 'LOCAL'}</span></div><h2>Make sense of your spending.</h2><p>{insightNote || 'Get a short summary of your largest spending category and recurring charges. This calculation runs locally in your app.'}</p><button className="button button-primary" onClick={getInsight} disabled={busy}><Icon name="spark" size={15} />{busy ? 'Working…' : 'Analyze my transactions'}</button><button className="button button-light" onClick={getAiInsight} disabled={aiBusy}><Icon name="spark" size={15} />{aiBusy ? 'Asking AI…' : 'Generate AI insight'}</button>{aiError && <p className="privacy-note" role="alert">{aiError}</p>}<p className="privacy-note">The local summary is calculated in your browser. The optional AI insight sends only aggregated category totals, counts, and subscription estimates to the server — never merchant names, dates, or individual transactions. AI notes are labeled and should be reviewed before acting.</p></div><div className="panel tips-panel"><h2>How insights work</h2><p>Spending totals and recurring charge checks are calculated by the app. The local note combines those calculations directly; the AI note asks a language model to explain the same aggregates, with server-side checks that its numbers match. Review subscription suggestions before acting.</p></div></section>}
         <footer className="footer"><span>Built for more mindful spending</span><span><i /> All numbers are estimates from uploaded transactions</span></footer>
       </div>
     </main>
