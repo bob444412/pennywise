@@ -23,7 +23,7 @@ ALLOWED_CATEGORIES = {
 }
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 DEFAULT_MODEL = "claude-haiku-5-5"  # cheapest current Haiku; override via ANTHROPIC_MODEL
-MAX_TOKENS = 220
+MAX_TOKENS = 1024
 TIMEOUT_SECONDS = 15.0
 RATE_LIMIT = 10            # LLM calls per IP ...
 RATE_WINDOW_SECONDS = 3600  # ... per hour (cache hits don't count)
@@ -155,8 +155,25 @@ def _call_anthropic(summary: AggregateSummary, api_key: str, model: str) -> dict
     text = "".join(block.get("text", "") for block in data.get("content", [])
                    if block.get("type") == "text").strip()
     # Tolerate code fences around the JSON.
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-    parsed = json.loads(text)
+    logging.info(
+    "Claude response: stop_reason=%s, text_length=%s",
+    data.get("stop_reason"),
+    len(text)
+)
+
+text = re.sub(
+    r"^```(?:json)?\s*|\s*```$",
+    "",
+    text.strip()
+)
+
+start = text.find("{")
+end = text.rfind("}")
+
+if start == -1 or end <= start:
+    raise ValueError("Claude did not return a complete JSON object")
+
+parsed = json.loads(text[start:end + 1])
     if not isinstance(parsed, dict):
         raise ValueError("LLM output was not a JSON object")
     return parsed
