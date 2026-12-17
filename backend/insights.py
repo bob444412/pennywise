@@ -196,16 +196,16 @@ def _call_anthropic(
 
     prompt = (
         "You are a careful personal-finance assistant. "
-        "Using ONLY the aggregated spending summary below, "
-        "write one short insight (max 2 sentences) and one "
-        "small actionable suggestion (max 1 sentence). "
-        "Use only numbers that appear in the summary or are "
-        "simple percentages of the total; never invent amounts, "
-        "merchants, dates, or trends. "
+        "Use ONLY the aggregated spending summary provided below. "
+        "Write one short insight and one actionable suggestion. "
+        "Do not include any numerical values, percentages, "
+        "currency amounts, dates, counts, or calculated savings "
+        "in either the insight or the action. "
+        "Describe spending patterns using words only. "
+        "Do not invent merchants, trends, or financial facts. "
         "Do not give investment, tax, or medical advice. "
-        "Do not include markdown formatting or code fences. "
-        'Reply with JSON only: {"insight": "...", "action": "..."}'
-        "\n\n"
+        "Return only a valid JSON object without markdown. "
+        'Use this format: {"insight": "...", "action": "..."}\n\n'
         f"Summary: {json.dumps(payload)}"
     )
 
